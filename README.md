@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # CloudSage AI
 **Autonomous Cloud Incident RCA & Resolution Assistant**
 
@@ -94,3 +95,7 @@ After the bad config test: `sudo rm /etc/nginx/conf.d/bad.conf; sudo systemctl s
 
 ## Clean up
 Empty the report bucket, run `sam delete --stack-name cloudsage-ai`, and delete the `/cloudsage/` parameters.
+=======
+# cloudsage-ai
+AI-powered AWS incident management platform for automated failure detection, root cause analysis, AI-generated incident summaries, and intelligent recovery recommendations with human approval.
+>>>>>>> 84d54aa6d036b1d76d83430b33984392d2748eff
