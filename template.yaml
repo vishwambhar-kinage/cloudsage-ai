@@ -1,0 +1,297 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: CloudSage AI - cloud incident root cause analysis and recovery
+
+Parameters:
+  AlertEmail: {Type: String}
+  VpcId: {Type: 'AWS::EC2::VPC::Id'}
+  SubnetId: {Type: 'AWS::EC2::Subnet::Id'}
+  LatestAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+  GitHubRepo: {Type: String, Default: ''}
+  AiModel: {Type: String, Default: claude-haiku-5-5}
+
+Resources:
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: metrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition: {StringEquals: {'cloudwatch:namespace': IncidentRCA}}
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref InstanceRole]}
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties: {GroupDescription: No inbound access, VpcId: !Ref VpcId}
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref InstanceProfile
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetId
+          GroupSet: [!Ref SecurityGroup]
+          AssociatePublicIpAddress: true
+      Tags: [{Key: Name, Value: rca-demo-server}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          dnf install -y nginx
+          systemctl enable --now nginx
+          cat > /usr/local/bin/push-metrics.sh <<'SCRIPT'
+          #!/bin/bash
+          T=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+          ID=$(curl -s -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-id)
+          UP=0; systemctl is-active --quiet nginx && UP=1
+          DISK=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+          aws cloudwatch put-metric-data --namespace IncidentRCA --metric-name ServiceUp --dimensions InstanceId=$ID --value $UP
+          aws cloudwatch put-metric-data --namespace IncidentRCA --metric-name DiskUsedPercent --dimensions InstanceId=$ID --value $DISK
+          SCRIPT
+          chmod +x /usr/local/bin/push-metrics.sh
+          printf '[Service]\nType=oneshot\nExecStart=/usr/local/bin/push-metrics.sh\n' > /etc/systemd/system/metrics.service
+          printf '[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/metrics.timer
+          systemctl daemon-reload
+          systemctl enable --now metrics.timer
+
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref AlertEmail}]
+  Reports:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  DiagnosticsDoc:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      Content:
+        schemaVersion: '2.2'
+        mainSteps:
+          - action: aws:runShellScript
+            name: run
+            inputs:
+              runCommand:
+                - |-
+                  echo '--- SERVICE ---'; systemctl is-active nginx
+                - |-
+                  echo '--- CONFIG ---'; nginx -t 2>&1
+                - |-
+                  echo '--- DISK ---'; df -h /
+                - |-
+                  echo '--- TOP ---'; ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -6
+                - |-
+                  echo '--- LOGS ---'; journalctl -u nginx --since '-5 min' -n 20 --no-pager
+                - |-
+                  echo '--- KERNEL ---'; journalctl -k --since '-5 min' --no-pager | grep -i 'out of memory' | tail -5
+  RestartDoc:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      Content:
+        schemaVersion: '2.2'
+        mainSteps:
+          - action: aws:runShellScript
+            name: run
+            inputs:
+              runCommand:
+                - |-
+                  systemctl restart nginx
+                - |-
+                  sleep 5
+                - |-
+                  systemctl is-active nginx
+  CleanDoc:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      Content:
+        schemaVersion: '2.2'
+        mainSteps:
+          - action: aws:runShellScript
+            name: run
+            inputs:
+              runCommand:
+                - |-
+                  rm -f /var/tmp/demo-fill*
+                - |-
+                  journalctl --vacuum-size=100M
+                - |-
+                  find /var/log -name '*.gz' -mtime +7 -delete
+                - |-
+                  systemctl restart nginx
+                - |-
+                  test $(df --output=pcent / | tail -1 | tr -dc 0-9) -lt 85
+  Incidents:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}, {AttributeName: sk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}, {AttributeName: sk, KeyType: RANGE}]
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+  DeadLetters:
+    Type: AWS::SQS::Queue
+    Properties: {MessageRetentionPeriod: 1209600}
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 2160
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetters.Arn, maxReceiveCount: 3}
+  AlarmRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        detail:
+          alarmName: [{prefix: !Sub '${AWS::StackName}-'}]
+          state: {value: [ALARM]}
+      Targets: [{Id: queue, Arn: !GetAtt Queue.Arn}]
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref Queue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+            Condition: {ArnEquals: {'aws:SourceArn': !GetAtt AlarmRule.Arn}}
+
+  RcaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.handler
+      Runtime: python3.13
+      Timeout: 360
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref Server
+          TOPIC_ARN: !Ref Topic
+          REPORT_BUCKET: !Ref Reports
+          TABLE_NAME: !Ref Incidents
+          DIAGNOSTICS_DOC: !Ref DiagnosticsDoc
+          RESTART_DOC: !Ref RestartDoc
+          CLEAN_DOC: !Ref CleanDoc
+          GITHUB_REPO: !Ref GitHubRepo
+          AI_MODEL: !Ref AiModel
+          SECRET_PREFIX: /cloudsage
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: ssm:SendCommand
+              Resource:
+                - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Server}
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${DiagnosticsDoc}
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${RestartDoc}
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${CleanDoc}
+            - Effect: Allow
+              Action: ec2:RebootInstances
+              Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Server}
+            - Effect: Allow
+              Action: [ssm:GetCommandInvocation, ec2:DescribeInstanceStatus, cloudtrail:LookupEvents]
+              Resource: '*'
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub ${Reports.Arn}/reports/*
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref Topic
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query]
+              Resource: !GetAtt Incidents.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudsage/*
+      Events:
+        Incoming:
+          Type: SQS
+          Properties: {Queue: !GetAtt Queue.Arn, BatchSize: 1}
+
+  ServiceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-service-down
+      Namespace: IncidentRCA
+      MetricName: ServiceUp
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+  DiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-disk-high
+      Namespace: IncidentRCA
+      MetricName: DiskUsedPercent
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-cpu-high
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+  InstanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-instance-check
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+  SystemAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-system-check
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+Outputs:
+  InstanceId: {Value: !Ref Server}
+  ReportBucket: {Value: !Ref Reports}
